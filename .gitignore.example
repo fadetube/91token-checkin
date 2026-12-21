@@ -1,0 +1,20 @@
+# 复制为 .gitignore 后生效
+# 运行时产生的 token 缓存含敏感信息，绝对不要提交
+.91token_state.json
+.91token_state.json.tmp
+
+# 日志
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

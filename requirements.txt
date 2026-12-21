@@ -1,0 +1,11 @@
+# 91Token 自动签到 — 依赖清单
+# 青龙面板：在「依赖管理 → Python3」中添加 Pillow
+# 1Panel / 本机：pip install -r requirements.txt
+#
+# 说明：脚本核心逻辑只用标准库，Pillow 仅用于解码验证码图片。
+# 如同时安装 numpy，滑块求解会走更快的向量化实现（结果与纯 Python 完全一致）。
+
+Pillow>=9.0.0
+
+# 可选：装了会自动启用，未装也能正常跑
+# numpy>=1.21
