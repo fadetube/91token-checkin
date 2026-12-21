@@ -4,6 +4,8 @@
 
 适合挂在青龙面板、1Panel 计划任务或系统 crontab 上，每天自动领签到额度。
 
+> 仓库地址：GitHub <https://github.com/fadetube/91token-checkin> ｜ Gitee <https://gitee.com/FadeTube/91token-checkin>
+
 ## 特性
 
 - **纯 Python 实现滑块识别**：用拼图块的 alpha 形状和背景暗度差定位缺口，实测命中率 100%（多次批量验证 8/8、6/6、5/5）
