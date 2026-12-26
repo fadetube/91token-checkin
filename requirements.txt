@@ -1,11 +1,16 @@
 # 91Token 自动签到 — 依赖清单
-# 青龙面板：在「依赖管理 → Python3」中添加 Pillow
+# 青龙面板：在「依赖管理 → Python3」中添加 Pillow 与 playwright
 # 1Panel / 本机：pip install -r requirements.txt
 #
-# 说明：脚本核心逻辑只用标准库，Pillow 仅用于解码验证码图片。
-# 如同时安装 numpy，滑块求解会走更快的向量化实现（结果与纯 Python 完全一致）。
+# 说明：
+# - Pillow 用于解码旧版自研拼图滑块；numpy 可选加速。
+# - 站点启用阿里云验证码时，必须安装 playwright 及 Chromium 浏览器：
+#     pip install playwright
+#     playwright install chromium --with-deps
+#   若系统已有 Chrome/Edge，可用 TOKEN91_CHROME_PATH 指定路径，无需下载浏览器。
 
 Pillow>=9.0.0
+playwright>=1.45.0
 
 # 可选：装了会自动启用，未装也能正常跑
 # numpy>=1.21

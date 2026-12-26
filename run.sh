@@ -4,7 +4,7 @@
 # =============================================================================
 # 作用：
 #   1. 自动定位 python3（1Panel 的 cron 环境 PATH 很窄，直接写 python3 常失败）
-#   2. 自动检查 Pillow，缺失时尝试安装（装不上就明确报错，不静默失败）
+#   2. 自动检查 Pillow / playwright，缺失时尝试安装（装不上就明确报错，不静默失败）
 #   3. 切到脚本所在目录，保证 token 缓存写在固定位置
 #   4. 支持用环境变量覆盖一切配置
 #
@@ -75,7 +75,40 @@ if ! "$PY" -c "import PIL" >/dev/null 2>&1; then
     log "Pillow 安装完成"
 fi
 
-# --- 4) 切目录并执行 ---------------------------------------------------------
+# --- 4) 检查 playwright（阿里云验证码需要）----------------------------------
+if ! "$PY" -c "import playwright" >/dev/null 2>&1; then
+    log "未检测到 playwright，尝试安装..."
+    INSTALLED=0
+    for cmd in "$PY -m pip install --quiet playwright" \
+               "$PY -m pip install --quiet --break-system-packages playwright" \
+               "$PY -m pip install --quiet -i https://pypi.tuna.tsinghua.edu.cn/simple playwright"; do
+        if $cmd >/dev/null 2>&1 && "$PY" -c "import playwright" >/dev/null 2>&1; then
+            INSTALLED=1
+            break
+        fi
+    done
+    if [ "$INSTALLED" -ne 1 ]; then
+        log "错误：playwright 安装失败。请手动执行："
+        log "  $PY -m pip install playwright"
+        exit 2
+    fi
+    log "playwright 安装完成"
+fi
+
+# 若系统未安装浏览器，且未指定 TOKEN91_CHROME_PATH，则下载 chromium
+if [ -z "${TOKEN91_CHROME_PATH:-}" ] && \
+   [ ! -f "/usr/bin/chromium" ] && [ ! -f "/usr/bin/google-chrome" ] && \
+   [ ! -f "/usr/bin/google-chrome-stable" ] && \
+   [ ! -f "/c/Program Files/Google/Chrome/Application/chrome.exe" ]; then
+    if ! "$PY" -c "from playwright.sync_api import sync_playwright; p=sync_playwright().start(); p.chromium.launch(headless=True); p.stop()" >/dev/null 2>&1; then
+        log "未检测到可用浏览器，尝试安装 playwright chromium..."
+        "$PY" -m playwright install chromium --with-deps >/dev/null 2>&1 || \
+        "$PY" -m playwright install chromium >/dev/null 2>&1 || \
+        log "警告：chromium 自动安装失败，请手动执行 $PY -m playwright install chromium --with-deps"
+    fi
+fi
+
+# --- 5) 切目录并执行 ---------------------------------------------------------
 cd "$SCRIPT_DIR" || exit 2
 
 "$PY" "$PY_SCRIPT"

@@ -1,34 +1,35 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-#依赖项:Pillow
-# 上一行是青龙面板的依赖声明，青龙会据此自动安装 Pillow，请勿删除或改动格式
+#依赖项:Pillow playwright
+# 上一行是青龙面板的依赖声明，青龙会据此自动安装 Pillow 与 playwright，请勿删除或改动格式
 """
-91Token 工厂 自动签到脚本（自动过滑块拼图验证码）
+91Token 工厂 自动签到脚本（自动过滑块验证码）
 ================================================================
 适用环境：青龙面板 / 1Panel 计划任务 / 任意 Linux+Python3 / Windows
-依赖：仅需 Pillow（用于解码验证码图片）；numpy 可选，没有也能跑
-网络：仅用 Python 标准库 urllib，无需 requests
+依赖：Pillow（解码拼图图片）；站点启用阿里云验证码时还需要 playwright + Chrome/Chromium
 
 站点：https://91token.com
-
-账号密码只从环境变量读取，脚本内不含任何凭据。
-token 缓存写在脚本同目录 .91token_state.json（已加入 .gitignore）。
 
 原理说明
 --------
 该站基于 New-API 二次开发，签到流程为：
-  1) POST /api/user/login                账号密码登录（需先过登录滑块）
+  1) POST /api/user/login                账号密码登录（需先过登录验证码）
   2) GET  /api/user/daily-reward?month=  查询当月签到状态
-  3) POST /api/user/daily-reward/captcha 取签到滑块题（返回背景图 + 拼图块 + y）
-  4) POST /api/user/daily-reward/captcha/verify  {id, x}  -> 返回 captcha token
-  5) POST /api/user/daily-reward         header: X-Captcha-Token -> 完成签到
+  3) 取签到验证码 token（阿里云 SDK 或自研拼图滑块）
+  4) POST /api/user/daily-reward         header: X-Captcha-Token -> 完成签到
 
-滑块求解
---------
-验证码背景图上有一块“拼图缺口”，缺口区域比其紧邻外围明显更暗。
-脚本按拼图块 alpha 形状生成 mask 与其外环 ring，在 [0, width-piece_size]
-范围内逐像素滑动，取 (mask 内平均暗度 - ring 平均暗度) 最大者作为答案。
-服务端容差实测约 ±3px，本方案实测 6/6 命中。
+验证码自适应
+------------
+脚本从 /api/status 读取 captcha_provider，自动选择对应方案：
+  - aliyun（当前站点）：使用 playwright 驱动真实浏览器执行阿里云验证码 SDK，
+    模拟人类轨迹拖动条形滑块，通过回调钩子捕获服务端签发的 captcha token。
+  - slider（旧版）：纯 HTTP 取题 + 图像差分求缺口 x 坐标，无需浏览器。
+  - turnstile：需人工介入，脚本会明确报错。
+
+阿里云模式首次部署需要在服务器安装浏览器：
+  pip install playwright
+  playwright install chromium --with-deps
+若系统已有 Chrome/Edge，可通过 TOKEN91_CHROME_PATH 指定路径复用，无需再下载。
 
 环境变量
 --------
@@ -42,6 +43,9 @@ token 缓存写在脚本同目录 .91token_state.json（已加入 .gitignore）�
   TOKEN91_DELAY        可选，滑块提交前随机延迟秒数上限，默认 1.5（0 关闭）
   TOKEN91_STATE_FILE   可选，token 缓存文件路径，默认脚本同目录
   TOKEN91_NO_CACHE     设为 1 则不使用 token 缓存，每次都重新登录
+  TOKEN91_CAPTCHA_PROVIDER  可选 auto/aliyun/slider，默认 auto
+  TOKEN91_CHROME_PATH  可选，Chrome/Chromium/Edge 可执行文件路径
+  TOKEN91_BROWSER_HEADLESS  可选，默认 1（无头）；桌面调试可设 0
 
 推送通知（按需任选其一，不配则只打印日志）
 ------------------------------------------
@@ -64,6 +68,7 @@ import base64
 import hashlib
 import io
 import json
+import math
 import os
 import random
 import re
@@ -353,7 +358,7 @@ def _solve_pure(bg_img, mask, ring, y: int, ps: int, width: int):
     if bg.size[0] != width:
         bg = bg.resize((width, bg.size[1]))
     W, H = bg.size
-    data = list(bg.getdata())
+    data = bg.tobytes()
 
     def dark_at(px: int, py: int) -> int:
         return 255 - data[py * W + px]
@@ -498,6 +503,251 @@ def _is_rate_limited(exc: BaseException) -> bool:
     return "429" in msg or "too many" in msg or "rate" in msg
 
 
+# ----------------------------------------------------------------------------
+# 阿里云验证码（浏览器自动化后端）
+# ----------------------------------------------------------------------------
+
+_HOOK_ALIYUN_JS = r"""
+(() => {
+  let _fn = null;
+  Object.defineProperty(window, 'initAliyunCaptcha', {
+    configurable: true,
+    get() { return _fn; },
+    set(v) {
+      if (typeof v !== 'function') { _fn = v; return; }
+      window.__ALIYUN_RAW__ = v;
+      _fn = function(cfg) {
+        const orig = cfg.success;
+        cfg.success = function(token) {
+          window.__CAPTCHA_TOKEN__ = token;
+          return orig && orig.apply(this, arguments);
+        };
+        return v.apply(this, arguments);
+      };
+    }
+  });
+})();
+"""
+
+_ANTI_DETECT_JS = r"""
+Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+window.chrome = {runtime: {}};
+Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+Object.defineProperty(navigator, 'languages', {get: () => ['zh-CN', 'zh']});
+"""
+
+
+def _find_browser_path() -> str:
+    custom = env("TOKEN91_CHROME_PATH")
+    if custom:
+        if os.path.exists(custom):
+            return custom
+        warn(f"TOKEN91_CHROME_PATH 指向的文件不存在：{custom}")
+    candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/microsoft-edge",
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return ""
+
+
+class AliyunBrowserCaptcha:
+    """用 Playwright 驱动真实浏览器完成阿里云条形滑块，捕获签发的 captcha token。"""
+
+    def __init__(self, base: str, proxy: str = ""):
+        self.base = base.rstrip("/")
+        self.proxy = proxy or (
+            env("HTTPS_PROXY") or env("https_proxy") or env("HTTP_PROXY") or env("http_proxy")
+        )
+        self.headless = env("TOKEN91_BROWSER_HEADLESS", "1") != "0"
+        self._pw = None
+        self._browser = None
+        self._ctx = None
+        self._page = None
+
+    def _ensure_browser(self):
+        if self._browser is not None:
+            return
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError as e:
+            raise RuntimeError(
+                "站点已启用阿里云验证码，需要 playwright："
+                "pip install playwright && playwright install chromium --with-deps"
+            ) from e
+
+        self._pw = sync_playwright().start()
+        exe = _find_browser_path()
+        launch_kw = {
+            "headless": self.headless,
+            "args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"],
+        }
+        if exe:
+            launch_kw["executable_path"] = exe
+        if self.proxy:
+            launch_kw["proxy"] = {"server": self.proxy}
+        try:
+            self._browser = self._pw.chromium.launch(**launch_kw)
+        except Exception as e:
+            self._pw.stop()
+            self._pw = None
+            raise RuntimeError(
+                f"启动浏览器失败（{e}）；请执行 playwright install chromium --with-deps "
+                "或用 TOKEN91_CHROME_PATH 指定已安装的 Chrome"
+            ) from e
+        self._ctx = self._browser.new_context(viewport={"width": 1280, "height": 900}, locale="zh-CN")
+        self._ctx.add_init_script(_HOOK_ALIYUN_JS)
+        self._ctx.add_init_script(_ANTI_DETECT_JS)
+        self._page = self._ctx.new_page()
+
+    def close(self):
+        for obj, fn in ((self._browser, "close"), (self._pw, "stop")):
+            if obj is not None:
+                try:
+                    getattr(obj, fn)()
+                except Exception:
+                    pass
+        self._browser = self._pw = self._ctx = self._page = None
+
+    def _mount_checkin(self, page):
+        """在 /profile 页面按站点参数实例化签到场景的阿里云验证码。"""
+        for _ in range(40):
+            if page.evaluate("typeof window.__ALIYUN_RAW__ === 'function' && typeof window.initAliyunCaptcha === 'function'"):
+                break
+            time.sleep(0.5)
+        else:
+            raise RuntimeError("阿里云验证码 SDK 未加载")
+
+        info = page.evaluate("""async () => {
+          const s = await (await fetch('/api/status')).json();
+          const d = s.data || {};
+          const sc = await (await fetch('/api/captcha/aliyun/scene?purpose=checkin')).json();
+          return {
+            prefix: d.aliyun_captcha_prefix,
+            region: d.aliyun_captcha_region || 'cn',
+            sceneId: d.aliyun_captcha_checkin_scene_id || d.aliyun_captcha_scene_id,
+            enc: sc.data && sc.data.encrypted_scene_id
+          };
+        }""")
+        if not info.get("sceneId") or not info.get("enc"):
+            raise RuntimeError("无法获取签到验证码场景参数")
+
+        page.evaluate("""(info) => {
+          const old = document.getElementById('tk_box');
+          if (old) old.remove();
+          const oldBtn = document.getElementById('tk_btn');
+          if (oldBtn) oldBtn.remove();
+          document.body.insertAdjacentHTML('beforeend',
+            '<div id="tk_box" style="position:fixed;left:40px;top:40px;width:400px;z-index:99999;background:#fff"></div>' +
+            '<button id="tk_btn" style="display:none"></button>');
+          window.__CAPTCHA_TOKEN__ = null;
+          window.AliyunCaptchaConfig = {region: info.region, prefix: info.prefix};
+          window.initAliyunCaptcha({
+            SceneId: info.sceneId, EncryptedSceneId: info.enc,
+            mode: 'embed', element: '#tk_box', button: '#tk_btn',
+            success: t => { window.__CAPTCHA_TOKEN__ = t; },
+            slideStyle: {width: 360, height: 40}, language: 'cn', timeout: 10000
+          });
+        }""", info)
+
+    def _drag_once(self, page) -> str:
+        """模拟人类轨迹将条形滑块拖到最右，返回捕获到的 token。"""
+        slider = page.locator("#aliyunCaptcha-sliding-slider")
+        body = page.locator("#aliyunCaptcha-sliding-body")
+        slider.wait_for(state="visible", timeout=35000)
+        time.sleep(0.9)
+
+        sb = slider.bounding_box()
+        bb = body.bounding_box()
+        if not sb or not bb:
+            return ""
+        sx = sb["x"] + sb["width"] / 2
+        sy = sb["y"] + sb["height"] / 2
+        target = bb["x"] + bb["width"] - sb["width"] / 2
+        dur = random.uniform(1.05, 1.40)
+        steps = 60
+
+        page.mouse.move(sx - random.uniform(15, 35), sy + random.uniform(-4, 4))
+        page.mouse.move(sx, sy, steps=6)
+        time.sleep(random.uniform(0.15, 0.28))
+        page.mouse.down()
+        time.sleep(0.08)
+        for i in range(1, steps + 1):
+            t = i / steps
+            ease = 0.5 - 0.5 * math.cos(math.pi * t)
+            x = sx + (target - sx) * ease + random.uniform(-0.4, 0.4)
+            y = sy + random.uniform(-0.6, 0.6)
+            page.mouse.move(x, y)
+            time.sleep(dur / steps)
+        page.mouse.up()
+
+        for _ in range(12):
+            time.sleep(0.35)
+            token = page.evaluate("window.__CAPTCHA_TOKEN__")
+            if isinstance(token, str) and token:
+                return token
+            cls = page.evaluate(
+                "document.querySelector('#aliyunCaptcha-sliding-slider')?.className || ''"
+            )
+            if "fail" in cls:
+                break
+        return ""
+
+    def get_token(self, purpose: str) -> str:
+        """purpose: login 或 checkin。"""
+        self._ensure_browser()
+        page = self._page
+        last = ""
+        for attempt in range(1, 6):
+            try:
+                page.evaluate("window.__CAPTCHA_TOKEN__ = null")
+                if purpose == "login":
+                    page.goto(self.base + "/sign-in", wait_until="domcontentloaded", timeout=60000)
+                    page.locator("#aliyunCaptcha-sliding-slider").wait_for(state="visible", timeout=35000)
+                    time.sleep(1.0)
+                else:
+                    page.goto(self.base + "/profile", wait_until="domcontentloaded", timeout=60000)
+                    self._mount_checkin(page)
+                    page.locator("#aliyunCaptcha-sliding-slider").wait_for(state="visible", timeout=35000)
+                    time.sleep(0.8)
+                token = self._drag_once(page)
+                if token:
+                    log(f"阿里云滑块通过（{purpose}，第 {attempt} 次，token {len(token)} 字符）")
+                    return token
+                last = "校验未通过"
+            except Exception as e:
+                last = str(e)
+            warn(f"阿里云滑块 {purpose} 第 {attempt}/5 次未通过：{last}")
+            time.sleep(random.uniform(1.0, 2.0))
+        raise RuntimeError(f"阿里云滑块 {purpose} 连续 5 次失败：{last}")
+
+
+_ALIYUN_BROWSER = None
+
+
+def get_aliyun_browser(base: str) -> AliyunBrowserCaptcha:
+    global _ALIYUN_BROWSER
+    if _ALIYUN_BROWSER is None:
+        _ALIYUN_BROWSER = AliyunBrowserCaptcha(base)
+    return _ALIYUN_BROWSER
+
+
+def close_aliyun_browser():
+    global _ALIYUN_BROWSER
+    if _ALIYUN_BROWSER is not None:
+        _ALIYUN_BROWSER.close()
+        _ALIYUN_BROWSER = None
+
+
 class Token91Client:
     def __init__(self, base: str, max_retry: int = 8, delay: float = 1.5):
         self.base = base.rstrip("/")
@@ -508,6 +758,30 @@ class Token91Client:
         self.access_token = ""
         self.access_expires_at = 0
         self.session_sid = ""
+        self.captcha_provider = ""
+
+    # -- 验证码类型自适应 ---------------------------------------------------
+    def detect_captcha_provider(self) -> str:
+        """从 /api/status 判断站点当前使用的验证码类型。"""
+        if self.captcha_provider:
+            return self.captcha_provider
+        override = env("TOKEN91_CAPTCHA_PROVIDER", "auto").lower()
+        if override in ("aliyun", "slider", "turnstile"):
+            self.captcha_provider = override
+            return override
+        try:
+            status, data = self.sess.get("/api/status")
+            d = (data or {}).get("data") or {}
+            p = str(d.get("captcha_provider") or "").lower()
+            if p in ("aliyun", "slider", "turnstile"):
+                self.captcha_provider = p
+            elif d.get("aliyun_captcha_enabled"):
+                self.captcha_provider = "aliyun"
+            else:
+                self.captcha_provider = "slider"
+        except Exception:
+            self.captcha_provider = "slider"
+        return self.captcha_provider
 
     # -- 滑块通用流程 -------------------------------------------------------
     def _captcha_headers(self, path: str) -> dict:
@@ -538,7 +812,13 @@ class Token91Client:
         raise RuntimeError(f"滑块校验未通过: {msg}")
 
     def solve_captcha(self, path: str, tag: str) -> str:
-        """取题 -> 求解 -> 校验，返回 captcha token。失败自动换题重试。"""
+        """取题 -> 求解 -> 校验，返回 captcha token。自动适配阿里云/自研滑块。"""
+        provider = self.detect_captcha_provider()
+        if provider == "aliyun":
+            purpose = "checkin" if path.startswith("/api/user/") else "login"
+            return get_aliyun_browser(self.base).get_token(purpose)
+        if provider == "turnstile":
+            raise RuntimeError("站点启用了 Cloudflare Turnstile，需要人工验证，脚本无法自动完成")
         last = ""
         for attempt in range(1, self.max_retry + 1):
             try:
@@ -605,6 +885,13 @@ class Token91Client:
 
             msg = (data or {}).get("message", f"HTTP {status}")
             last_msg = msg
+            code = str((data or {}).get("code") or "")
+            # 会话数达上限：重试无用，需先在已登录设备清理旧会话
+            if code == "AUTH_SESSION_LIMIT" or "too many active login sessions" in msg.lower():
+                raise RuntimeError(
+                    "登录会话数已达站点上限（50），请先在浏览器登录该账号 → "
+                    "Login sessions → Sign out other sessions 清理旧会话后重试"
+                )
             # 只有验证码类失败才重试；账号密码错误直接抛出
             if "Puzzle" in msg or "验证" in msg or "滑块" in msg or "captcha" in msg.lower():
                 log(f"登录第 {attempt}/{self.max_retry} 次被验证码拦截，换题重试")
@@ -882,6 +1169,20 @@ def parse_accounts() -> list:
 # 单账号处理
 # ----------------------------------------------------------------------------
 
+def _trim_sessions(client, tag: str) -> None:
+    """历史会话接近站点上限时自动清理，防止下次登录被 AUTH_SESSION_LIMIT 拒绝。"""
+    try:
+        status, data = client.sess.get("/api/user/sessions", None, client._auth_headers())
+        items = (data or {}).get("data") or []
+        if not isinstance(items, list) or len(items) < 45:
+            return
+        st, res = client.sess.post("/api/user/sessions/revoke-others", None, client._auth_headers())
+        if isinstance(res, dict) and res.get("success"):
+            log(f"{tag} 已清理 {len(items) - 1} 个历史登录会话（避免触发会话上限）")
+    except Exception:
+        pass
+
+
 def process_account(index: int, username: str, password: str, state: dict) -> dict:
     base = env("TOKEN91_API_BASE", "https://91token.com")
     max_retry = env_int("TOKEN91_MAX_RETRY", 8)
@@ -893,23 +1194,39 @@ def process_account(index: int, username: str, password: str, state: dict) -> di
     client = Token91Client(base, max_retry=max_retry, delay=delay)
     client.username = username
 
-    # 1) 尝试复用缓存 token
+    # 1) 尝试复用缓存 token；过期则先用刷新令牌续期，避免反复登录累积会话
     cached = state.get(username) or {}
     reused = False
     if isinstance(cached, dict) and cached.get("access_token"):
         exp = int(cached.get("access_expires_at") or 0)
-        if exp - 60 > int(time.time()):
-            client.access_token = cached["access_token"]
-            client.access_expires_at = exp
-            client.session_sid = cached.get("session_sid") or ""
-            client.sess.load_cookies(cached.get("cookies") or [])
-            try:
-                client.reward_status()
-                reused = True
-                log(f"{tag} 复用缓存 token 有效")
-            except Exception:
-                log(f"{tag} 缓存 token 已失效，重新登录")
+        client.access_token = cached["access_token"]
+        client.access_expires_at = exp
+        client.session_sid = cached.get("session_sid") or ""
+        client.sess.load_cookies(cached.get("cookies") or [])
+        try:
+            client.reward_status()
+            reused = True
+            log(f"{tag} 复用缓存 token 有效")
+        except Exception:
+            client.access_token = ""
+            if client.try_refresh():
+                cached["access_token"] = client.access_token
+                cached["access_expires_at"] = client.access_expires_at
+                cached["session_sid"] = client.session_sid
+                cached["cookies"] = client.sess.dump_cookies()
+                cached["updated_at"] = int(time.time())
+                state[username] = cached
+                save_state(state)
+                try:
+                    client.reward_status()
+                    reused = True
+                    log(f"{tag} 缓存会话已自动续期")
+                except Exception:
+                    reused = False
+            if not reused:
+                log(f"{tag} 缓存会话已失效，重新登录")
                 client.access_token = ""
+                client.access_expires_at = 0
 
     # 2) 登录
     if not reused:
@@ -934,6 +1251,7 @@ def process_account(index: int, username: str, password: str, state: dict) -> di
             "updated_at": int(time.time()),
         }
         save_state(state)
+        _trim_sessions(client, tag)
 
     # 3) 查状态
     status_data = client.reward_status()
@@ -1064,3 +1382,5 @@ if __name__ == "__main__":
     except Exception as exc:
         err(f"脚本异常终止：{exc}")
         sys.exit(1)
+    finally:
+        close_aliyun_browser()
